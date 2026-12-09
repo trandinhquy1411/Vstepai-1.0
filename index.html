@@ -1335,7 +1335,8 @@
         startDate: td,
         remindTime: "20:00",
         geminiKey: "",
-        geminiModel: "gemini-2.5-flash",
+        geminiModel: "gemini-3.5-flash-lite",
+        detectedModels: ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"],
         dates: buildSchedule(td),
         done: [],
         tasks: {},
@@ -1361,6 +1362,12 @@
         if (!merged.known || typeof merged.known !== "object") merged.known = {};
         if (!Array.isArray(merged.qHist)) merged.qHist = [];
         if (!Array.isArray(merged.aiQuizzes)) merged.aiQuizzes = [];
+        if (!Array.isArray(merged.detectedModels) || !merged.detectedModels.length) {
+          merged.detectedModels = base.detectedModels.slice();
+        }
+        if (["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"].indexOf(merged.geminiModel) !== -1) {
+          merged.geminiModel = "gemini-3.5-flash-lite";
+        }
         return merged;
       } catch (e) {
         return base;
@@ -1874,23 +1881,98 @@
       renderAll();
     }
 
+    // Tự động dò danh sách model đang hỗ trợ gói miễn phí từ API Key
+    async function detectGeminiModels(silent) {
+      const keyEl = document.getElementById("geminiKeyInput");
+      const apiKey = (keyEl && keyEl.value.trim()) ? keyEl.value.trim() : (st.geminiKey || "").trim();
+      if (!apiKey) {
+        if (!silent) toast("Hãy dán Gemini API Key trước khi dò model!");
+        return null;
+      }
+      st.geminiKey = apiKey;
+      if (!silent) {
+        aiLoading = true;
+        aiStatusMsg = "Đang dò danh sách model khả dụng cho API Key của bạn...";
+        renderReview();
+      }
+      try {
+        const resp = await fetch("https://generativelanguage.googleapis.com/v1beta/models?key=" + encodeURIComponent(apiKey));
+        const data = await resp.json();
+        if (!resp.ok) {
+          const msg = (data && data.error && data.error.message) ? data.error.message : ("HTTP " + resp.status);
+          throw new Error(msg);
+        }
+        const valid = (data.models || [])
+          .filter(function(m) {
+            return m.name && Array.isArray(m.supportedGenerationMethods) &&
+              m.supportedGenerationMethods.indexOf("generateContent") !== -1 &&
+              m.name.indexOf("gemini") !== -1 &&
+              m.name.indexOf("embedding") === -1 &&
+              m.name.indexOf("tts") === -1 &&
+              m.name.indexOf("image") === -1 &&
+              m.name.indexOf("vision") === -1;
+          })
+          .map(function(m) { return m.name.replace(/^models\//, ""); });
+
+        if (!valid.length) throw new Error("Không tìm thấy model Gemini nào hỗ trợ tạo văn bản.");
+
+        // Ưu tiên xếp các bản flash-lite và flash mới nhất lên đầu
+        valid.sort(function(a, b) {
+          const score = function(x) {
+            let s = 0;
+            if (x.indexOf("3.5-flash-lite") !== -1) s += 100;
+            else if (x.indexOf("flash-lite") !== -1) s += 80;
+            else if (x.indexOf("flash") !== -1) s += 60;
+            if (x.indexOf("3.5") !== -1) s += 30;
+            else if (x.indexOf("3.0") !== -1 || x.indexOf("3-") !== -1) s += 20;
+            if (x.indexOf("preview") !== -1 || x.indexOf("exp") !== -1) s -= 5;
+            return s;
+          };
+          return score(b) - score(a);
+        });
+
+        st.detectedModels = valid.slice(0, 12);
+        st.geminiModel = st.detectedModels[0];
+        save();
+        if (!silent) {
+          aiLoading = false;
+          aiStatusMsg = "Đã tìm thấy " + valid.length + " model! Đã tự động chọn: " + st.geminiModel;
+          toast("Đã chọn model khả dụng: " + st.geminiModel);
+          renderReview();
+        }
+        return st.geminiModel;
+      } catch (err) {
+        if (!silent) {
+          aiLoading = false;
+          aiStatusMsg = "Lỗi dò model: " + err.message;
+          renderReview();
+        }
+        return null;
+      }
+    }
+
     // Gọi trực tiếp Gemini API miễn phí
     async function callGeminiDirect() {
+      const keyEl = document.getElementById("geminiKeyInput");
+      if (keyEl && keyEl.value.trim()) {
+        st.geminiKey = keyEl.value.trim();
+        save();
+      }
       const apiKey = (st.geminiKey || "").trim();
       if (!apiKey) {
-        toast("Hãy dán Gemini API Key miễn phí trước, hoặc dùng Chế độ 2 (Mở app Gemini)!");
+        toast("Hãy dán Gemini API Key miễn phí trước, hoặc dùng Cách 2 (Mở app Gemini)!");
         return;
       }
       const session = getSelectedAiSession();
       const prompt = buildPromptForSession(session, aiTaskType, aiQuizCount);
-      const model = st.geminiModel || "gemini-2.5-flash";
-      const endpoint = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(apiKey);
+      let model = (st.geminiModel || "gemini-3.5-flash-lite").trim();
 
       aiLoading = true;
       aiStatusMsg = "Đang kết nối Gemini (" + model + ") để tạo bài tập...";
       renderReview();
 
-      try {
+      async function requestOnce(modelName) {
+        const endpoint = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(modelName) + ":generateContent?key=" + encodeURIComponent(apiKey);
         const resp = await fetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1900,19 +1982,44 @@
           })
         });
         const data = await resp.json();
-        if (!resp.ok) {
-          const errText = (data && data.error && data.error.message) ? data.error.message : ("HTTP " + resp.status);
-          throw new Error(errText);
+        return { ok: resp.ok, status: resp.status, data: data };
+      }
+
+      try {
+        let res = await requestOnce(model);
+        // Nếu model hiện tại bị Google ngưng hỗ trợ hoặc báo đề xuất model mới, tự động thử chuyển model
+        if (!res.ok) {
+          const errText = (res.data && res.data.error && res.data.error.message) ? res.data.error.message : ("HTTP " + res.status);
+          const suggestedMatch = errText.match(/models\/(gemini-[a-z0-9.\-]+)/i);
+          let fallbackModel = null;
+          if (suggestedMatch && suggestedMatch[1] && suggestedMatch[1] !== model) {
+            fallbackModel = suggestedMatch[1];
+          } else if (errText.indexOf("no longer available") !== -1 || errText.indexOf("not found") !== -1) {
+            fallbackModel = await detectGeminiModels(true);
+          }
+          if (fallbackModel && fallbackModel !== model) {
+            model = fallbackModel;
+            st.geminiModel = model;
+            if (st.detectedModels.indexOf(model) === -1) st.detectedModels.unshift(model);
+            save();
+            aiStatusMsg = "Model cũ đã dừng, đang tự động chuyển sang " + model + "...";
+            renderReview();
+            res = await requestOnce(model);
+          }
+          if (!res.ok) {
+            const errText2 = (res.data && res.data.error && res.data.error.message) ? res.data.error.message : ("HTTP " + res.status);
+            throw new Error(errText2);
+          }
         }
-        const reply = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts
-          ? data.candidates[0].content.parts.map(function(p) { return p.text || ""; }).join("\n")
+        const reply = res.data && res.data.candidates && res.data.candidates[0] && res.data.candidates[0].content && res.data.candidates[0].content.parts
+          ? res.data.candidates[0].content.parts.map(function(p) { return p.text || ""; }).join("\n")
           : "";
         if (!reply) throw new Error("Gemini không trả về nội dung.");
         aiLoading = false;
         applyImportedAiData(reply, aiTaskType, session);
       } catch (err) {
         aiLoading = false;
-        aiStatusMsg = "Lỗi kết nối: " + err.message + " (Kiểm tra mạng, API Key hoặc đổi model).";
+        aiStatusMsg = "Lỗi kết nối: " + err.message + " — Hãy bấm nút 'Tự dò model khả dụng' ở bên dưới.";
         renderReview();
       }
     }
@@ -1952,10 +2059,17 @@
     function saveGeminiConfig() {
       const keyEl = document.getElementById("geminiKeyInput");
       const modEl = document.getElementById("geminiModelSelect");
+      const customEl = document.getElementById("geminiCustomModelInput");
       if (keyEl) st.geminiKey = keyEl.value.trim();
-      if (modEl) st.geminiModel = modEl.value;
+      const customVal = customEl ? customEl.value.trim().replace(/^models\//, "") : "";
+      if (customVal) {
+        st.geminiModel = customVal;
+        if (st.detectedModels.indexOf(customVal) === -1) st.detectedModels.unshift(customVal);
+      } else if (modEl) {
+        st.geminiModel = modEl.value;
+      }
       save();
-      toast("Đã lưu cấu hình kết nối Gemini!");
+      toast("Đã lưu cấu hình Gemini (" + st.geminiModel + ")!");
       renderReview();
     }
 
@@ -2066,16 +2180,25 @@
           writingBlock +
           '<div class="card">' +
             '<div class="section-title">Cấu hình Gemini API Key miễn phí (cho Cách 1)</div>' +
-            '<p style="font-size:12px;color:var(--muted);margin-bottom:8px;">Lấy khóa miễn phí tại <b>aistudio.google.com/apikey</b> rồi dán vào đây (chỉ lưu nội bộ trên điện thoại của bạn).</p>' +
+            '<p style="font-size:12px;color:var(--muted);margin-bottom:8px;">Lấy khóa miễn phí tại <b>aistudio.google.com</b> (biểu tượng chìa khóa) rồi dán vào đây (chỉ lưu nội bộ trên điện thoại của bạn).</p>' +
             '<div class="form-group"><label>Gemini API Key</label><input id="geminiKeyInput" type="password" class="form-ctrl" placeholder="AIzaSy..." value="' + escHtml(st.geminiKey) + '"></div>' +
-            '<div class="form-group"><label>Chọn Model Gemini</label>' +
+            '<div class="form-group"><label>Chọn Model Gemini (Mặc định: gemini-3.5-flash-lite)</label>' +
               '<select id="geminiModelSelect" class="form-ctrl">' +
-                '<option value="gemini-2.5-flash" ' + (st.geminiModel === "gemini-2.5-flash" ? "selected" : "") + '>gemini-2.5-flash (Khuyên dùng - Nhanh & Miễn phí)</option>' +
-                '<option value="gemini-2.0-flash" ' + (st.geminiModel === "gemini-2.0-flash" ? "selected" : "") + '>gemini-2.0-flash (Dự phòng)</option>' +
-                '<option value="gemini-1.5-flash" ' + (st.geminiModel === "gemini-1.5-flash" ? "selected" : "") + '>gemini-1.5-flash (Nhẹ)</option>' +
+                (function() {
+                  const list = st.detectedModels && st.detectedModels.length ? st.detectedModels.slice() : ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"];
+                  if (st.geminiModel && list.indexOf(st.geminiModel) === -1) list.unshift(st.geminiModel);
+                  return list.map(function(m) {
+                    const lbl = m === "gemini-3.5-flash-lite" ? m + " (Khuyên dùng - Miễn phí)" : m;
+                    return '<option value="' + escHtml(m) + '" ' + (st.geminiModel === m ? "selected" : "") + '>' + escHtml(lbl) + '</option>';
+                  }).join("");
+                })() +
               '</select>' +
             '</div>' +
-            '<button class="btn btn-outline" onclick="saveGeminiConfig()">Lưu khóa API</button>' +
+            '<div class="form-group"><label>Hoặc tự nhập tên model mới (để trống nếu dùng ô chọn trên)</label><input id="geminiCustomModelInput" type="text" class="form-ctrl" placeholder="VD: gemini-3.5-flash-lite"></div>' +
+            '<div class="btn-row">' +
+              '<button class="btn btn-outline" onclick="saveGeminiConfig()">💾 Lưu cấu hình</button>' +
+              '<button class="btn btn-ai-soft" ' + (aiLoading ? "disabled" : "") + ' onclick="detectGeminiModels(false)">🔍 Tự dò model</button>' +
+            '</div>' +
           '</div>';
       } else if (revMode === "qz") {
         const qTopics = [
